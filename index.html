@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>TuneSync — Chromatic &amp; 6-Ring Strobe Tuner</title>
-  <meta name="description" content="Precision chromatic and 6-ring concentric stroboscopic guitar tuner. Outer ring is high e (e4). Designed for desktop and mobile browsers including Android.">
+  <meta name="description" content="True stroboscopic 6-ring standing-wave tuner paired with a processed chromatic cents meter. Outer ring is high e (e4). Designed for desktop and mobile browsers including Android.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
@@ -66,6 +66,25 @@
       </div>
     </header>
 
+    <!-- Primary Action: Start / Stop Microphone (placed right below title) -->
+    <section class="action-section top-action-section">
+      <button id="mic-btn" class="btn-play" type="button">
+        <div class="btn-play-content">
+          <svg id="mic-on-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+            <line x1="12" y1="19" x2="12" y2="23"></line>
+            <line x1="8" y1="23" x2="16" y2="23"></line>
+          </svg>
+          <svg id="mic-stop-icon" class="hidden" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+          </svg>
+          <span id="mic-btn-text">START TUNER</span>
+        </div>
+        <span class="shortcut-hint" id="mic-btn-hint">Requests microphone permission · [Space] on desktop</span>
+      </button>
+    </section>
+
     <!-- Main Card -->
     <main class="main-card">
       <!-- Status Banner (mirrors nome's sync-banner) -->
@@ -74,7 +93,7 @@
           <span class="indicator-dot" id="mic-indicator-dot"></span>
           <span class="indicator-text" id="mic-status-text">MIC READY</span>
         </div>
-        <div class="clock-display" id="freq-display" title="Detected Frequency">
+        <div class="clock-display" id="freq-display" title="Chromatic Detected Frequency">
           ---.-- Hz
         </div>
       </div>
@@ -100,28 +119,25 @@
           <span class="viz-label">Display Mode</span>
           <div class="viz-mode-tabs" role="tablist" aria-label="Tuner Display Mode">
             <button class="viz-tab active" data-mode="both" role="tab" aria-selected="true" title="Show both strobe rings and chromatic meter">Both</button>
-            <button class="viz-tab" data-mode="strobe" role="tab" aria-selected="false" title="6-ring concentric stroboscopic tuner">Strobe</button>
-            <button class="viz-tab" data-mode="chromatic" role="tab" aria-selected="false" title="Chromatic needle and cents meter">Chromatic</button>
+            <button class="viz-tab" data-mode="strobe" role="tab" aria-selected="false" title="True optical 6-ring standing-wave stroboscopic tuner">Strobe</button>
+            <button class="viz-tab" data-mode="chromatic" role="tab" aria-selected="false" title="Processed chromatic needle and cents meter">Chromatic</button>
           </div>
         </div>
 
         <div class="viz-viewport">
-          <!-- 6-Ring Concentric Stroboscopic Visualizer -->
+          <!-- True Optical 6-Ring Concentric Stroboscopic Visualizer -->
           <div class="viz-panel strobe-panel" id="strobe-panel">
             <div class="strobe-direction-legend" id="strobe-direction-legend">
               <span class="dir-hint dir-flat" id="dir-flat-label">&#x21BA; CCW = FLAT</span>
-              <span class="dir-hint dir-lock">STILL = IN TUNE</span>
+              <span class="dir-hint dir-lock">STILL = STANDING WAVE</span>
               <span class="dir-hint dir-sharp" id="dir-sharp-label">CW = SHARP &#x21BB;</span>
             </div>
             <div class="strobe-canvas-wrapper">
-              <canvas id="strobe-canvas" width="380" height="380" aria-label="Six concentric stroboscopic tuning rings"></canvas>
-              <div class="strobe-idle-overlay" id="strobe-idle-overlay">
-                <span class="strobe-idle-pill">Tap Start to Listen</span>
-              </div>
+              <canvas id="strobe-canvas" width="380" height="380" aria-label="Six concentric optical stroboscopic tuning rings displaying raw audio waveforms"></canvas>
             </div>
           </div>
 
-          <!-- Regular Chromatic Meter Visualizer -->
+          <!-- Processed Chromatic Meter Visualizer -->
           <div class="viz-panel chromatic-panel" id="chromatic-panel">
             <div class="chromatic-scale-labels">
               <span>-50&#xA2;</span>
@@ -145,7 +161,7 @@
         </div>
       </section>
 
-      <!-- Note & Cents Hero Readout (mirrors nome's bpm-hero) -->
+      <!-- Note & Cents Hero Readout (Chromatic processed readout) -->
       <section class="note-hero-section">
         <div class="note-hero">
           <div class="note-value-wrapper" id="note-value-wrapper">
@@ -157,8 +173,8 @@
           <div class="target-readout" id="target-readout">Target: —</div>
         </div>
 
-        <!-- Live Input Level Bar -->
-        <div class="input-level-row" aria-label="Microphone input level">
+        <!-- Live Boosted Input Level Bar & Quick Mic Gain Control -->
+        <div class="input-level-row" aria-label="Boosted microphone input level">
           <span class="level-label">MIC</span>
           <div class="level-track">
             <div class="level-fill" id="level-fill"></div>
@@ -166,10 +182,10 @@
           <span class="level-db" id="level-db">-- dB</span>
         </div>
 
-        <!-- Guitar String Selector / Ring Lock Bar -->
+        <!-- Guitar String Selector / Highlight & Chromatic Lock Bar -->
         <div class="string-selector" id="string-selector" aria-label="Select or lock a guitar string ring">
           <div class="string-header-row">
-            <span class="section-label">Strings (Tap to Lock Ring)</span>
+            <span class="section-label">Strings (Tap to Highlight / Lock Chromatic)</span>
             <button type="button" id="unlock-string-btn" class="link-btn hidden">Auto Detect</button>
           </div>
           <div class="strings-grid" id="strings-grid">
@@ -200,25 +216,6 @@
         </div>
       </section>
 
-      <!-- Primary Action: Start / Stop Microphone -->
-      <section class="action-section">
-        <button id="mic-btn" class="btn-play" type="button">
-          <div class="btn-play-content">
-            <svg id="mic-on-icon" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-              <line x1="12" y1="19" x2="12" y2="23"></line>
-              <line x1="8" y1="23" x2="16" y2="23"></line>
-            </svg>
-            <svg id="mic-stop-icon" class="hidden" width="26" height="26" viewBox="0 0 24 24" fill="currentColor">
-              <rect x="6" y="6" width="12" height="12" rx="2"></rect>
-            </svg>
-            <span id="mic-btn-text">START TUNER</span>
-          </div>
-          <span class="shortcut-hint" id="mic-btn-hint">Requests microphone permission · [Space] on desktop</span>
-        </button>
-      </section>
-
       <!-- Advanced Options Drawer (mirrors nome's settings-drawer) -->
       <section class="settings-drawer">
         <button id="drawer-toggle-btn" class="drawer-header" type="button" aria-expanded="false">
@@ -227,7 +224,7 @@
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
             </svg>
-            Advanced Options (A4 Pitch, Strobe, Audio, Tone)
+            Advanced Options (Mic Gain, Strobe, A4, Tone)
           </span>
           <svg class="chevron-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polyline points="6 9 12 15 18 9"></polyline>
@@ -235,17 +232,26 @@
         </button>
 
         <div id="drawer-content" class="drawer-content hidden">
-          <!-- Reference Pitch A4 -->
+          <!-- Mic Input Gain -->
           <div class="setting-item">
             <div class="setting-text">
-              <span class="setting-title">Reference Pitch (A4)</span>
-              <span class="setting-desc">Concert pitch calibration (<span id="a4-val">440</span> Hz)</span>
+              <label for="mic-gain-slider" class="setting-title">Mic Gain Boost</label>
+              <span class="setting-desc" id="mic-gain-val">12x (+21.6 dB)</span>
             </div>
-            <div class="offset-controls">
-              <button id="a4-minus-1" class="btn btn-small" type="button">-1</button>
-              <button id="a4-reset" class="btn btn-small" type="button">440</button>
-              <button id="a4-plus-1" class="btn btn-small" type="button">+1</button>
+            <input type="range" id="mic-gain-slider" min="1" max="40" step="1" value="12" class="setting-range">
+          </div>
+
+          <!-- Strobe Persistence (analog phosphor decay time) -->
+          <div class="setting-item">
+            <div class="setting-text">
+              <label for="strobe-persist-select" class="setting-title">Strobe Persistence</label>
+              <span class="setting-desc">Longer decay cancels more random room noise</span>
             </div>
+            <select id="strobe-persist-select" class="custom-select">
+              <option value="0.18">Fast (0.18s)</option>
+              <option value="0.32" selected>Standard (0.32s)</option>
+              <option value="0.55">Deep (0.55s)</option>
+            </select>
           </div>
 
           <!-- Strobe Spin Direction -->
@@ -260,24 +266,24 @@
             </select>
           </div>
 
-          <!-- Strobe Sensitivity -->
+          <!-- Reference Pitch A4 -->
           <div class="setting-item">
             <div class="setting-text">
-              <label for="strobe-sens-select" class="setting-title">Strobe Sensitivity</label>
-              <span class="setting-desc">Ring rotation responsiveness near 0 cents</span>
+              <span class="setting-title">Reference Pitch (A4)</span>
+              <span class="setting-desc">Concert pitch calibration (<span id="a4-val">440</span> Hz)</span>
             </div>
-            <select id="strobe-sens-select" class="custom-select">
-              <option value="normal">Standard</option>
-              <option value="fine">Fine (Studio)</option>
-              <option value="calm">Smooth (Stage)</option>
-            </select>
+            <div class="offset-controls">
+              <button id="a4-minus-1" class="btn btn-small" type="button">-1</button>
+              <button id="a4-reset" class="btn btn-small" type="button">440</button>
+              <button id="a4-plus-1" class="btn btn-small" type="button">+1</button>
+            </div>
           </div>
 
-          <!-- In-Tune Tolerance -->
+          <!-- In-Tune Tolerance (Chromatic) -->
           <div class="setting-item">
             <div class="setting-text">
               <label for="tolerance-select" class="setting-title">In-Tune Tolerance</label>
-              <span class="setting-desc">Green lock window for indicator &amp; string check</span>
+              <span class="setting-desc">Green lock window for chromatic meter &amp; string check</span>
             </div>
             <select id="tolerance-select" class="custom-select">
               <option value="5">&#xB1;5 cents (Quick)</option>
@@ -286,13 +292,13 @@
             </select>
           </div>
 
-          <!-- Noise Gate / Sensitivity -->
+          <!-- Chromatic Noise Gate -->
           <div class="setting-item">
             <div class="setting-text">
-              <label for="gate-slider" class="setting-title">Input Gate</label>
-              <span class="setting-desc" id="gate-val-text">-46 dB</span>
+              <label for="gate-slider" class="setting-title">Chromatic Gate</label>
+              <span class="setting-desc" id="gate-val-text">-50 dB (post-gain)</span>
             </div>
-            <input type="range" id="gate-slider" min="-65" max="-20" step="1" value="-46" class="setting-range">
+            <input type="range" id="gate-slider" min="-70" max="-20" step="1" value="-50" class="setting-range">
           </div>
 
           <!-- Raw Mic Audio (Disable Android DSP) -->
@@ -325,8 +331,8 @@
           <span class="diag-val" id="diag-a4">440 Hz</span>
         </div>
         <div class="diag-item">
-          <span class="diag-label">Confidence:</span>
-          <span class="diag-val" id="diag-conf">--%</span>
+          <span class="diag-label">Gain:</span>
+          <span class="diag-val" id="diag-gain">12x</span>
         </div>
         <div class="diag-item">
           <span class="diag-label">Sample Rate:</span>
@@ -361,33 +367,34 @@
         </button>
       </div>
       <div class="modal-body">
-        <p><strong>TuneSync</strong> combines a regular chromatic cents meter with a 6-ring concentric stroboscopic tuner powered by real-time YIN pitch detection in the Web Audio API.</p>
+        <p><strong>TuneSync</strong> pairs a <strong>true optical stroboscopic tuner</strong> (zero pitch-detection processing on the rings) with a <strong>processed chromatic cents meter</strong> (YIN pitch detection).</p>
 
-        <h3>Strobe Spin Direction:</h3>
+        <h3>True Stroboscopic Principle:</h3>
+        <p>Every audio sample is folded directly onto each ring at its exact target frequency phase (<code>&phi; = -f<sub>k</sub>&middot;t mod 1</code>) using an audio-thread sample stream with phosphor persistence decay:</p>
         <ul>
-          <li><strong>Clockwise (right):</strong> Note is <strong>sharp</strong> (too high) — loosen the string slightly.</li>
-          <li><strong>Counter-clockwise (left):</strong> Note is <strong>flat</strong> (too low) — tighten the string slightly.</li>
-          <li><strong>Stationary (locked):</strong> Note is <strong>in tune</strong>.</li>
+          <li><strong>Standing wave (still):</strong> Note is <strong>in tune</strong> — positive and negative crests reinforce on the same angles.</li>
+          <li><strong>Clockwise drift:</strong> Note is <strong>sharp</strong> (too high) — loosen slightly.</li>
+          <li><strong>Counter-clockwise drift:</strong> Note is <strong>flat</strong> (too low) — tighten slightly.</li>
+          <li><strong>Visual noise rejection:</strong> Uncorrelated room noise and other frequencies cancel out toward zero, leaving only coherent in-tune notes bright.</li>
         </ul>
-        <p>This matches standard hardware strobe tuners (such as Peterson StroboStomp). You can reverse it in Advanced Options if preferred.</p>
 
         <h3>The 6 Concentric Rings:</h3>
         <ul>
-          <li><strong>Ring 1 (outer):</strong> High <strong>e4</strong> (329.63 Hz)</li>
-          <li><strong>Ring 2:</strong> <strong>B3</strong> (246.94 Hz)</li>
-          <li><strong>Ring 3:</strong> <strong>G3</strong> (196.00 Hz)</li>
-          <li><strong>Ring 4:</strong> <strong>D3</strong> (146.83 Hz)</li>
-          <li><strong>Ring 5:</strong> <strong>A2</strong> (110.00 Hz)</li>
-          <li><strong>Ring 6 (inner):</strong> Low <strong>E2</strong> (82.41 Hz — or D2 in Drop D)</li>
+          <li><strong>Ring 1 (outer):</strong> High <strong>e4</strong> (329.63 Hz, 12 cycles)</li>
+          <li><strong>Ring 2:</strong> <strong>B3</strong> (246.94 Hz, 9 cycles)</li>
+          <li><strong>Ring 3:</strong> <strong>G3</strong> (196.00 Hz, 7 cycles)</li>
+          <li><strong>Ring 4:</strong> <strong>D3</strong> (146.83 Hz, 5 cycles)</li>
+          <li><strong>Ring 5:</strong> <strong>A2</strong> (110.00 Hz, 4 cycles)</li>
+          <li><strong>Ring 6 (inner):</strong> Low <strong>E2</strong> (82.41 Hz, 3 cycles — or D2 in Drop D)</li>
         </ul>
-        <p>In <strong>Chromatic</strong> mode, all 12 notes are tracked and the 6 rings act as a multi-resolution harmonic strobe.</p>
+        <p>Cycle counts are proportioned so every guitar string drifts at virtually the same visual angular speed for a given cents error. In <strong>Chromatic</strong> mode, the 6 rings track octave/harmonic multiples of the chromatic pitch.</p>
 
         <h3>Mobile &amp; Android Microphone Tips:</h3>
         <ul>
           <li><strong>HTTPS required:</strong> Mobile browsers only grant microphone access over <code>https://</code> (GitHub Pages works out of the box) or <code>localhost</code>.</li>
           <li><strong>Permission blocked?</strong> On Android Chrome, tap the lock/tune icon next to the address bar &rarr; <em>Permissions</em> &rarr; <em>Microphone</em> &rarr; <em>Allow</em>, then reload.</li>
-          <li><strong>Raw Mic Mode:</strong> Enabled by default to disable voice echo cancellation, noise suppression, and auto-gain control so sustained guitar notes read accurately.</li>
-          <li><strong>Screen Wake Lock:</strong> Keeps your phone display awake while actively tuning.</li>
+          <li><strong>Mic Gain Boost:</strong> Defaults to <strong>12x (+21.6 dB)</strong> for acoustic and phone microphones; adjust in Advanced Options if using a loud line-in or quiet acoustic room.</li>
+          <li><strong>Raw Mic Mode:</strong> Enabled by default to disable voice echo cancellation, noise suppression, and auto-gain control.</li>
         </ul>
       </div>
       <div class="modal-footer">

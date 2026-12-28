@@ -1,6 +1,8 @@
 /* ==========================================================================
-   TuneSync — Chromatic & 6-Ring Concentric Stroboscopic Tuner
-   Pure client-side Web Audio API (YIN pitch detection) + Canvas 2D Strobe
+   TuneSync — True Optical 6-Ring Strobe & Processed Chromatic Tuner
+   - Strobe rings: raw sample-accurate phase folding with phosphor persistence
+     (in-tune = standing wave, sharp = CW, flat = CCW, noise cancels visually)
+   - Chromatic section: YIN pitch detection on boosted mic audio
    ========================================================================== */
 
 (function () {
@@ -11,36 +13,111 @@
   const NOTE_ACCIDENTALS = ['', '#', '', '#', '', '', '#', '', '#', '', '#', ''];
   const NOTE_FULL = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
+  const STROBE_BINS = 48; // Phase bins per single wave cycle on each ring
+  const RING_COUNT = 6;
+
+  // Cycle counts proportioned so f_k / cycles_k ≈ 27.5 Hz across all 6 guitar strings
+  // (every string drifts at virtually the same angular speed for a given cents error!)
+  const RING_CYCLES = [12, 9, 7, 5, 4, 3];
+
   // Outer-to-inner ring definitions (Ring 0 = outermost = high e4)
   const TUNING_PRESETS = {
     guitar: [
-      { ring: 0, label: 'e', midi: 64, name: 'e4' },
-      { ring: 1, label: 'B', midi: 59, name: 'B3' },
-      { ring: 2, label: 'G', midi: 55, name: 'G3' },
-      { ring: 3, label: 'D', midi: 50, name: 'D3' },
-      { ring: 4, label: 'A', midi: 45, name: 'A2' },
-      { ring: 5, label: 'E', midi: 40, name: 'E2' }
+      { ring: 0, label: 'e', midi: 64, name: 'e4', cycles: 12 },
+      { ring: 1, label: 'B', midi: 59, name: 'B3', cycles: 9 },
+      { ring: 2, label: 'G', midi: 55, name: 'G3', cycles: 7 },
+      { ring: 3, label: 'D', midi: 50, name: 'D3', cycles: 5 },
+      { ring: 4, label: 'A', midi: 45, name: 'A2', cycles: 4 },
+      { ring: 5, label: 'E', midi: 40, name: 'E2', cycles: 3 }
     ],
     dropd: [
-      { ring: 0, label: 'e', midi: 64, name: 'e4' },
-      { ring: 1, label: 'B', midi: 59, name: 'B3' },
-      { ring: 2, label: 'G', midi: 55, name: 'G3' },
-      { ring: 3, label: 'D', midi: 50, name: 'D3' },
-      { ring: 4, label: 'A', midi: 45, name: 'A2' },
-      { ring: 5, label: 'D', midi: 38, name: 'D2' }
+      { ring: 0, label: 'e', midi: 64, name: 'e4', cycles: 12 },
+      { ring: 1, label: 'B', midi: 59, name: 'B3', cycles: 9 },
+      { ring: 2, label: 'G', midi: 55, name: 'G3', cycles: 7 },
+      { ring: 3, label: 'D', midi: 50, name: 'D3', cycles: 5 },
+      { ring: 4, label: 'A', midi: 45, name: 'A2', cycles: 4 },
+      { ring: 5, label: 'D', midi: 38, name: 'D2', cycles: 3 }
     ]
   };
 
-  // Segment counts from outer ring (index 0, high e) to inner ring (index 5, low E)
-  const RING_SEGMENTS = [36, 30, 24, 20, 16, 12];
-  // Relative harmonic speed multipliers used in Chromatic mode
-  const CHROMATIC_RING_RATIOS = [1.0, 0.85, 0.72, 0.6, 0.5, 0.42];
+  // --- AudioWorklet Processor Source (sample-accurate optical strobe folding) ---
+  // For each sample x[n], subtract f_k / sampleRate from phase[k]:
+  //   - f == f_k (in tune)  => stationary standing wave
+  //   - f >  f_k (sharp)    => crests drift clockwise (+theta)
+  //   - f <  f_k (flat)     => crests drift counter-clockwise (-theta)
+  //   - noise / other notes => positive & negative samples cancel toward zero
+  const STROBE_WORKLET_CODE = `
+    class StrobeFoldingProcessor extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ringCount = 6;
+        this.binsPerRing = 48;
+        this.phases = new Float64Array(6);
+        this.freqs = new Float64Array([329.6276, 246.9417, 195.9977, 146.8324, 110.0, 82.4069]);
+        this.bins = new Float32Array(6 * 48);
+        this.tau = 0.32;
+        this.samplesSincePost = 0;
+        this.postInterval = Math.round(sampleRate / 60);
 
-  const SENSITIVITY_GAIN = {
-    fine: 1.75,
-    normal: 1.0,
-    calm: 0.6
-  };
+        this.port.onmessage = (e) => {
+          const msg = e.data;
+          if (!msg) return;
+          if (msg.type === 'freqs' && msg.freqs && msg.freqs.length === 6) {
+            for (let k = 0; k < 6; k++) this.freqs[k] = msg.freqs[k];
+          } else if (msg.type === 'tau' && typeof msg.tau === 'number') {
+            this.tau = Math.max(0.08, Math.min(1.5, msg.tau));
+          } else if (msg.type === 'reset') {
+            this.bins.fill(0);
+          }
+        };
+      }
+
+      process(inputs) {
+        const input = inputs[0];
+        if (!input || !input[0]) return true;
+        const ch = input[0];
+        const len = ch.length;
+        const sr = sampleRate;
+        const tau = this.tau;
+        const B = this.binsPerRing;
+        const blockDecay = Math.exp(-len / (sr * tau));
+        const depositScale = B / (sr * tau);
+
+        for (let k = 0; k < 6; k++) {
+          const offset = k * B;
+          // Decay phosphor persistence once per block
+          for (let b = 0; b < B; b++) {
+            this.bins[offset + b] *= blockDecay;
+          }
+
+          let phase = this.phases[k];
+          const phaseStep = this.freqs[k] / sr;
+
+          // Fold every raw audio sample into its exact phase bin (linear interpolation)
+          for (let i = 0; i < len; i++) {
+            phase -= phaseStep;
+            if (phase < 0) phase += 1;
+            const pos = phase * B;
+            const b0 = pos | 0;
+            const frac = pos - b0;
+            const b1 = b0 + 1 < B ? b0 + 1 : 0;
+            const weighted = ch[i] * depositScale;
+            this.bins[offset + b0] += weighted * (1 - frac);
+            this.bins[offset + b1] += weighted * frac;
+          }
+          this.phases[k] = phase;
+        }
+
+        this.samplesSincePost += len;
+        if (this.samplesSincePost >= this.postInterval) {
+          this.samplesSincePost = 0;
+          this.port.postMessage({ bins: new Float32Array(this.bins) });
+        }
+        return true;
+      }
+    }
+    registerProcessor('strobe-folding-processor', StrobeFoldingProcessor);
+  `;
 
   // --- Application State ---
   const state = {
@@ -48,24 +125,25 @@
     displayMode: 'both', // 'both' | 'strobe' | 'chromatic'
     tuningMode: 'guitar', // 'guitar' | 'dropd' | 'chromatic'
     a4Freq: 440,
-    strobeDirection: 'cw', // 'cw' (sharp = clockwise) | 'ccw'
-    strobeSensitivity: 'normal',
+    micGain: 12, // Linear gain multiplier (12x = +21.6 dB)
+    strobeTau: 0.32, // Phosphor persistence time constant (seconds)
+    strobeDirection: 'cw', // 'cw' (sharp = CW) | 'ccw'
     toleranceCents: 3,
-    gateDb: -46,
+    gateDb: -50, // Post-gain noise gate for chromatic section only
     rawMic: true,
 
-    // Runtime audio/UI state
+    // Runtime state
     isListening: false,
     isRequestingMic: false,
-    lockedRing: null, // 0..5 (0 = outer high e), or null for auto
+    lockedRing: null, // Highlights ring & locks chromatic target
     activeRing: -1,
     activeMidi: null,
+    chromaticTargetFreq: 110,
     activeNoteText: '--',
     activeNoteAcc: '',
     activeOctave: '',
     targetFreq: null,
     detectedFreq: null,
-    rawCents: 0,
     smoothCents: 0,
     confidence: 0,
     inputDb: -100,
@@ -73,14 +151,17 @@
     signalHoldTimer: 0,
     lastFrameTime: 0,
 
-    // Per-ring strobe angles (radians) & velocity (rad/s) for smooth flywheel coasting
-    ringAngles: [0, 0, 0, 0, 0, 0],
-    ringVelocities: [0, 0, 0, 0, 0, 0],
+    // Live raw strobe phase bins (6 rings * 48 bins)
+    strobeBins: new Float32Array(RING_COUNT * STROBE_BINS),
+    displayBins: new Float32Array(RING_COUNT * STROBE_BINS),
+    strobeEngine: 'none', // 'worklet' | 'script' | 'none'
+
+    // Track tuned strings (confirmed by chromatic meter)
     tunedStrings: new Set(),
     inTuneHoldStart: 0,
     inTuneHoldRing: -1,
 
-    // Median smoothing buffer for frequency stability
+    // Median smoothing buffer for chromatic section
     freqHistory: [],
     lastStableMidi: null,
 
@@ -100,6 +181,13 @@
     closeModalBtn: document.getElementById('close-modal-btn'),
     modalOkBtn: document.getElementById('modal-ok-btn'),
 
+    // Primary button (at top)
+    micBtn: document.getElementById('mic-btn'),
+    micOnIcon: document.getElementById('mic-on-icon'),
+    micStopIcon: document.getElementById('mic-stop-icon'),
+    micBtnText: document.getElementById('mic-btn-text'),
+    micBtnHint: document.getElementById('mic-btn-hint'),
+
     // Status banner & alert
     micStatusIndicator: document.getElementById('mic-status-indicator'),
     micStatusText: document.getElementById('mic-status-text'),
@@ -113,7 +201,6 @@
     strobePanel: document.getElementById('strobe-panel'),
     chromaticPanel: document.getElementById('chromatic-panel'),
     strobeCanvas: document.getElementById('strobe-canvas'),
-    strobeIdleOverlay: document.getElementById('strobe-idle-overlay'),
     dirFlatLabel: document.getElementById('dir-flat-label'),
     dirLockLabel: document.querySelector('.dir-lock'),
     dirSharpLabel: document.getElementById('dir-sharp-label'),
@@ -145,22 +232,17 @@
     tuningButtons: document.querySelectorAll('.seg-btn'),
     modeSubtext: document.getElementById('mode-subtext'),
 
-    // Primary button
-    micBtn: document.getElementById('mic-btn'),
-    micOnIcon: document.getElementById('mic-on-icon'),
-    micStopIcon: document.getElementById('mic-stop-icon'),
-    micBtnText: document.getElementById('mic-btn-text'),
-    micBtnHint: document.getElementById('mic-btn-hint'),
-
     // Drawer & settings
     drawerToggleBtn: document.getElementById('drawer-toggle-btn'),
     drawerContent: document.getElementById('drawer-content'),
+    micGainSlider: document.getElementById('mic-gain-slider'),
+    micGainVal: document.getElementById('mic-gain-val'),
+    strobePersistSelect: document.getElementById('strobe-persist-select'),
+    strobeDirSelect: document.getElementById('strobe-dir-select'),
     a4Val: document.getElementById('a4-val'),
     a4Minus1: document.getElementById('a4-minus-1'),
     a4Reset: document.getElementById('a4-reset'),
     a4Plus1: document.getElementById('a4-plus-1'),
-    strobeDirSelect: document.getElementById('strobe-dir-select'),
-    strobeSensSelect: document.getElementById('strobe-sens-select'),
     toleranceSelect: document.getElementById('tolerance-select'),
     gateSlider: document.getElementById('gate-slider'),
     gateValText: document.getElementById('gate-val-text'),
@@ -170,7 +252,7 @@
 
     // Diagnostics
     diagA4: document.getElementById('diag-a4'),
-    diagConf: document.getElementById('diag-conf'),
+    diagGain: document.getElementById('diag-gain'),
     diagSr: document.getElementById('diag-sr'),
 
     // QR share
@@ -179,19 +261,39 @@
     qrUrlLabel: document.getElementById('qr-url-label')
   };
 
-  // --- Canvas Geometry ---
+  // --- Canvas & Fast Polar Lookup Table (LUT) for Smooth Analog Strobe Rendering ---
   const strobeCtx = el.strobeCanvas.getContext('2d');
+  const LUT_SIZE = 280; // Crisp polar raster drawn onto offscreen canvas, scaled cleanly to DPR
+  const offscreenCanvas = document.createElement('canvas');
+  offscreenCanvas.width = LUT_SIZE;
+  offscreenCanvas.height = LUT_SIZE;
+  const offCtx = offscreenCanvas.getContext('2d');
+  const offImgData = offCtx.createImageData(LUT_SIZE, LUT_SIZE);
+
+  // Per-pixel LUT: ring index (-1 = outside/gap, 0..5 = ring), phase bin offset [0..STROBE_BINS-1]
+  const lutRing = new Int8Array(LUT_SIZE * LUT_SIZE);
+  const lutBin = new Uint8Array(LUT_SIZE * LUT_SIZE);
+  const lutEdge = new Float32Array(LUT_SIZE * LUT_SIZE); // Smooth anti-aliased edge coverage
+
   let canvasSize = 340;
-  let ringGeom = []; // Cached [{ outerR, innerR, midR }] for rendering & tap hit-testing
+  let ringGeom = [];
 
   // --- Web Audio Globals ---
   let audioCtx = null;
   let micStream = null;
   let micSource = null;
+  let micGainNode = null;
   let analyser = null;
+  let strobeWorkletNode = null;
+  let strobeScriptNode = null;
+  let silentSinkNode = null;
   let timeBuffer = null;
   let yinBuffer = null;
   let wakeLock = null;
+
+  // Fallback ScriptProcessor phase accumulators
+  const fallbackPhases = new Float64Array(RING_COUNT);
+  let fallbackFreqs = new Float64Array(RING_COUNT);
 
   // Reference tone nodes
   let toneOsc = null;
@@ -211,10 +313,13 @@
     return 1200 * Math.log2(freq / targetFreq);
   }
 
+  function gainToDb(g) {
+    return 20 * Math.log10(Math.max(1e-4, g));
+  }
+
   function formatMidiParts(midi) {
     const pitchClass = ((midi % 12) + 12) % 12;
     const octave = Math.floor(midi / 12) - 1;
-    // Lowercase 'e' for guitar high e4 (clarity with E2)
     const letter = (midi === 64 && state.tuningMode !== 'chromatic') ? 'e' : NOTE_NAMES[pitchClass];
     return {
       letter,
@@ -232,6 +337,89 @@
 
   function getPreset() {
     return TUNING_PRESETS[state.tuningMode] || null;
+  }
+
+  function getStrobeTargetFreqs() {
+    const preset = getPreset();
+    if (preset) {
+      return preset.map((s) => midiToFreq(s.midi));
+    }
+    // Chromatic mode: all 6 rings fold to the detected chromatic target frequency
+    // at staggered cycle counts [12,9,7,5,4,3] for multi-resolution strobe reading
+    const f = state.chromaticTargetFreq || 110;
+    return [f, f, f, f, f, f];
+  }
+
+  function syncStrobeFreqs() {
+    const freqs = getStrobeTargetFreqs();
+    for (let k = 0; k < RING_COUNT; k++) fallbackFreqs[k] = freqs[k];
+    if (strobeWorkletNode && strobeWorkletNode.port) {
+      strobeWorkletNode.port.postMessage({ type: 'freqs', freqs });
+    }
+  }
+
+  function syncStrobeTau() {
+    if (strobeWorkletNode && strobeWorkletNode.port) {
+      strobeWorkletNode.port.postMessage({ type: 'tau', tau: state.strobeTau });
+    }
+  }
+
+  // --- Precompute Polar Pixel Lookup Table ---
+  function buildPolarLUT() {
+    const cx = LUT_SIZE / 2;
+    const cy = LUT_SIZE / 2;
+    const maxR = LUT_SIZE * 0.455;
+    const minInnerR = LUT_SIZE * 0.14;
+    const totalSpan = maxR - minInnerR;
+    const gap = Math.max(2, LUT_SIZE * 0.0085);
+    const thickness = (totalSpan - gap * 5) / 6;
+
+    const radii = [];
+    for (let k = 0; k < RING_COUNT; k++) {
+      const outerR = maxR - k * (thickness + gap);
+      const innerR = outerR - thickness;
+      radii.push({ outerR, innerR });
+    }
+
+    const dirSign = state.strobeDirection === 'cw' ? 1 : -1;
+
+    for (let y = 0; y < LUT_SIZE; y++) {
+      const dy = y - cy;
+      for (let x = 0; x < LUT_SIZE; x++) {
+        const dx = x - cx;
+        const idx = y * LUT_SIZE + x;
+        const r = Math.hypot(dx, dy);
+
+        let matched = -1;
+        let edgeCov = 0;
+        for (let k = 0; k < RING_COUNT; k++) {
+          const { outerR, innerR } = radii[k];
+          if (r >= innerR - 0.75 && r <= outerR + 0.75) {
+            matched = k;
+            const dOuter = outerR - r;
+            const dInner = r - innerR;
+            const minDist = Math.min(dOuter, dInner);
+            edgeCov = Math.max(0, Math.min(1, (minDist + 0.75) / 1.5));
+            break;
+          }
+        }
+
+        if (matched === -1) {
+          lutRing[idx] = -1;
+          lutEdge[idx] = 0;
+          lutBin[idx] = 0;
+        } else {
+          // Angle 0 at 12 o'clock, increasing clockwise
+          let angle = Math.atan2(dy, dx) + Math.PI / 2;
+          if (angle < 0) angle += Math.PI * 2;
+          let norm = (angle / (Math.PI * 2)) * dirSign * RING_CYCLES[matched];
+          norm = ((norm % 1) + 1) % 1;
+          lutRing[idx] = matched;
+          lutEdge[idx] = edgeCov;
+          lutBin[idx] = Math.floor(norm * STROBE_BINS) % STROBE_BINS;
+        }
+      }
+    }
   }
 
   // --- Status & Alert Helpers ---
@@ -252,17 +440,13 @@
     el.micAlert.classList.add('hidden');
   }
 
-  // --- Screen Wake Lock (prevents mobile screen sleeping while tuning) ---
+  // --- Screen Wake Lock ---
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || !state.isListening) return;
     try {
       wakeLock = await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release', () => {
-        wakeLock = null;
-      });
-    } catch (_) {
-      // Non-fatal; unsupported or battery-saver active
-    }
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (_) {}
   }
 
   function releaseWakeLock() {
@@ -278,7 +462,7 @@
       setMicStatus('HTTPS REQUIRED', 'warning');
       showAlert(
         'Secure Connection Needed (HTTPS)',
-        'Mobile browsers including Android Chrome only allow microphone access over https:// (such as GitHub Pages) or localhost. Reload this page using HTTPS to enable tuning.',
+        'Mobile browsers including Android Chrome only allow microphone access over https:// (such as GitHub Pages) or localhost.',
         true
       );
       return;
@@ -306,7 +490,7 @@
             setMicStatus('MIC BLOCKED', 'error');
             showAlert(
               'Microphone Permission Blocked',
-              'Tap the lock/tune icon next to the address bar → Permissions → Microphone → Allow. On Android, also verify Settings → Apps → Browser → Permissions → Microphone.',
+              'Tap the lock/tune icon next to the address bar → Permissions → Microphone → Allow. On Android, also check Settings → Apps → Browser → Permissions → Microphone.',
               false
             );
           } else {
@@ -315,18 +499,14 @@
         };
         applyPerm();
         perm.onchange = applyPerm;
-      } catch (_) {
-        // Safari and some Android WebViews throw on querying 'microphone'
-      }
+      } catch (_) {}
     }
   }
 
   // --- Audio Context Helper ---
   function ensureAudioContext() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) {
-      throw new Error('Web Audio API is not supported in this browser.');
-    }
+    if (!AudioCtx) throw new Error('Web Audio API is not supported in this browser.');
     if (!audioCtx) {
       try {
         audioCtx = new AudioCtx({ latencyHint: 'interactive' });
@@ -338,6 +518,89 @@
       audioCtx.resume().catch(() => {});
     }
     return audioCtx;
+  }
+
+  // --- Start Optical Strobe Pipeline (AudioWorklet with ScriptProcessor fallback) ---
+  async function attachStrobePipeline(ctx, sourceNode) {
+    const freqs = getStrobeTargetFreqs();
+    for (let k = 0; k < RING_COUNT; k++) fallbackFreqs[k] = freqs[k];
+    state.strobeBins.fill(0);
+    state.displayBins.fill(0);
+
+    // Zero-gain sink keeps pull-based audio graph running cleanly without speaker feedback
+    silentSinkNode = ctx.createGain();
+    silentSinkNode.gain.value = 0;
+    silentSinkNode.connect(ctx.destination);
+
+    if (ctx.audioWorklet && typeof AudioWorkletNode === 'function') {
+      let blobUrl = null;
+      try {
+        blobUrl = URL.createObjectURL(new Blob([STROBE_WORKLET_CODE], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+
+        strobeWorkletNode = new AudioWorkletNode(ctx, 'strobe-folding-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1
+        });
+        strobeWorkletNode.port.onmessage = (e) => {
+          if (e.data && e.data.bins) {
+            state.strobeBins.set(e.data.bins);
+          }
+        };
+        strobeWorkletNode.port.postMessage({ type: 'freqs', freqs });
+        strobeWorkletNode.port.postMessage({ type: 'tau', tau: state.strobeTau });
+
+        sourceNode.connect(strobeWorkletNode);
+        strobeWorkletNode.connect(silentSinkNode);
+        state.strobeEngine = 'worklet';
+        return;
+      } catch (_) {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+      }
+    }
+
+    // Fallback: ScriptProcessorNode for older Android WebViews / browsers
+    if (typeof ctx.createScriptProcessor === 'function') {
+      strobeScriptNode = ctx.createScriptProcessor(1024, 1, 1);
+      fallbackPhases.fill(0);
+      strobeScriptNode.onaudioprocess = (event) => {
+        const ch = event.inputBuffer.getChannelData(0);
+        const len = ch.length;
+        const sr = ctx.sampleRate;
+        const tau = state.strobeTau;
+        const blockDecay = Math.exp(-len / (sr * tau));
+        const depositScale = STROBE_BINS / (sr * tau);
+
+        for (let k = 0; k < RING_COUNT; k++) {
+          const offset = k * STROBE_BINS;
+          for (let b = 0; b < STROBE_BINS; b++) {
+            state.strobeBins[offset + b] *= blockDecay;
+          }
+          let phase = fallbackPhases[k];
+          const phaseStep = fallbackFreqs[k] / sr;
+          for (let i = 0; i < len; i++) {
+            phase -= phaseStep;
+            if (phase < 0) phase += 1;
+            const pos = phase * STROBE_BINS;
+            const b0 = pos | 0;
+            const frac = pos - b0;
+            const b1 = b0 + 1 < STROBE_BINS ? b0 + 1 : 0;
+            const weighted = ch[i] * depositScale;
+            state.strobeBins[offset + b0] += weighted * (1 - frac);
+            state.strobeBins[offset + b1] += weighted * frac;
+          }
+          fallbackPhases[k] = phase;
+        }
+      };
+      sourceNode.connect(strobeScriptNode);
+      strobeScriptNode.connect(silentSinkNode);
+      state.strobeEngine = 'script';
+    } else {
+      state.strobeEngine = 'none';
+    }
   }
 
   // --- Start / Stop Microphone ---
@@ -359,7 +622,7 @@
       setMicStatus('MIC UNSUPPORTED', 'error');
       showAlert(
         'Microphone Not Available',
-        'Your browser does not expose navigator.mediaDevices.getUserMedia. Please try a modern version of Chrome, Edge, Firefox, or Safari.',
+        'Your browser does not expose navigator.mediaDevices.getUserMedia. Please try a modern browser.',
         false
       );
       return;
@@ -369,17 +632,14 @@
     setMicStatus('REQUESTING MIC...', 'warning');
     el.micBtnText.textContent = 'WAITING FOR MIC...';
 
-    // Stop reference tone so it doesn't feed back into the mic
     if (state.tonePlaying) stopReferenceTone();
 
     try {
-      // Create & resume AudioContext synchronously inside the user gesture
       const ctx = ensureAudioContext();
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
 
-      // Request raw unprocessed mic audio for accurate guitar pitch detection
       const rawConstraints = {
         audio: state.rawMic
           ? {
@@ -395,7 +655,6 @@
       try {
         stream = await navigator.mediaDevices.getUserMedia(rawConstraints);
       } catch (err) {
-        // Some Android devices reject boolean constraints as OverconstrainedError
         if (err && (err.name === 'OverconstrainedError' || err.name === 'NotSupportedError')) {
           stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
         } else {
@@ -404,7 +663,6 @@
       }
 
       micStream = stream;
-      // Handle unexpected track end (e.g., Bluetooth disconnect or incoming call on Android)
       const audioTrack = stream.getAudioTracks()[0];
       if (audioTrack) {
         audioTrack.addEventListener('ended', () => {
@@ -419,19 +677,27 @@
         });
       }
 
-      // Ensure AudioContext resumed after permission prompt dialog closes
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
 
+      // Boost raw mic signal via GainNode feeding both strobe rings & chromatic analyser
       micSource = ctx.createMediaStreamSource(stream);
+      micGainNode = ctx.createGain();
+      micGainNode.gain.setValueAtTime(state.micGain, ctx.currentTime);
+      micSource.connect(micGainNode);
+
+      // Processed chromatic analyser branch
       analyser = ctx.createAnalyser();
       analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0;
-      micSource.connect(analyser);
+      micGainNode.connect(analyser);
 
       timeBuffer = new Float32Array(analyser.fftSize);
       yinBuffer = new Float32Array(Math.floor(analyser.fftSize / 2));
+
+      // Raw optical stroboscopic branch
+      await attachStrobePipeline(ctx, micGainNode);
 
       state.isListening = true;
       state.isRequestingMic = false;
@@ -444,7 +710,6 @@
       el.micStopIcon.classList.remove('hidden');
       el.micBtnText.textContent = 'STOP TUNER';
       el.micBtnHint.textContent = 'Listening live · tap to release microphone';
-      el.strobeIdleOverlay.classList.add('hidden-soft');
       setMicStatus('LISTENING', 'listening');
 
       requestWakeLock();
@@ -472,11 +737,7 @@
       );
     } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
       setMicStatus('NO MIC FOUND', 'error');
-      showAlert(
-        'No Microphone Detected',
-        'Connect a microphone or headset and try again.',
-        false
-      );
+      showAlert('No Microphone Detected', 'Connect a microphone or headset and try again.', false);
     } else if (name === 'NotReadableError' || name === 'TrackStartError') {
       setMicStatus('MIC BUSY', 'error');
       showAlert(
@@ -502,6 +763,24 @@
   }
 
   function cleanupAudioNodes() {
+    if (strobeWorkletNode) {
+      try { strobeWorkletNode.disconnect(); } catch (_) {}
+      strobeWorkletNode.port.onmessage = null;
+      strobeWorkletNode = null;
+    }
+    if (strobeScriptNode) {
+      try { strobeScriptNode.disconnect(); } catch (_) {}
+      strobeScriptNode.onaudioprocess = null;
+      strobeScriptNode = null;
+    }
+    if (silentSinkNode) {
+      try { silentSinkNode.disconnect(); } catch (_) {}
+      silentSinkNode = null;
+    }
+    if (micGainNode) {
+      try { micGainNode.disconnect(); } catch (_) {}
+      micGainNode = null;
+    }
     if (micSource) {
       try { micSource.disconnect(); } catch (_) {}
       micSource = null;
@@ -516,6 +795,7 @@
       });
       micStream = null;
     }
+    state.strobeEngine = 'none';
   }
 
   function stopMicrophone() {
@@ -531,18 +811,17 @@
     state.freqHistory = [];
     state.inTuneHoldStart = 0;
     state.inTuneHoldRing = -1;
+    state.strobeBins.fill(0);
 
     el.micBtn.classList.remove('playing');
     el.micOnIcon.classList.remove('hidden');
     el.micStopIcon.classList.add('hidden');
     el.micBtnText.textContent = 'START TUNER';
     el.micBtnHint.textContent = 'Requests microphone permission · [Space] on desktop';
-    updateIdleOverlay();
     el.intuneOverlay.classList.remove('active');
     el.levelFill.style.width = '0%';
     el.levelDb.textContent = '-- dB';
     el.freqDisplay.textContent = '---.-- Hz';
-    el.diagConf.textContent = '--%';
 
     resetReadoutDisplay();
     setMicStatus('MIC READY', '');
@@ -558,7 +837,6 @@
       if (state.activeRing >= 0 && preset[state.activeRing]) {
         return { freq: midiToFreq(preset[state.activeRing].midi), label: preset[state.activeRing].name };
       }
-      // Default to outer high e4
       return { freq: midiToFreq(preset[0].midi), label: preset[0].name };
     }
     const midi = state.activeMidi !== null ? state.activeMidi : 69;
@@ -633,11 +911,10 @@
     el.refToneDesc.textContent = 'Play target string pitch to tune by ear';
   }
 
-  // --- YIN Pitch Detection Algorithm ---
+  // --- YIN Pitch Detection Algorithm (for Chromatic Section ONLY) ---
   function detectPitchYIN(buffer, sampleRate) {
     const n = buffer.length;
 
-    // 1. Compute RMS & remove DC offset
     let mean = 0;
     for (let i = 0; i < n; i++) mean += buffer[i];
     mean /= n;
@@ -654,20 +931,16 @@
       return { freq: -1, confidence: 0, db };
     }
 
-    // Search range: ~48 Hz (low below Drop D / bass B1-ish) to ~1150 Hz (high frets/overtones)
     const minFreq = 48;
     const maxFreq = 1150;
     const halfN = Math.floor(n / 2);
     const tauMin = Math.max(2, Math.floor(sampleRate / maxFreq));
     const tauMax = Math.min(halfN - 2, Math.floor(sampleRate / minFreq));
-
-    // Dynamic integration window so we always stay inside buffer bounds even at high sample rates
     const winSize = Math.min(halfN, n - tauMax - 2);
     if (winSize < 256 || tauMax <= tauMin) {
       return { freq: -1, confidence: 0, db };
     }
 
-    // 2. Squared difference function d(tau)
     yinBuffer[0] = 1;
     let runningSum = 0;
 
@@ -678,14 +951,10 @@
         sum += delta * delta;
       }
       yinBuffer[tau] = sum;
-
-      // 3. Cumulative mean normalized difference d'(tau)
       runningSum += sum;
       yinBuffer[tau] = runningSum > 0 ? (yinBuffer[tau] * tau) / runningSum : 1;
     }
 
-    // 4. Absolute threshold: pick the FIRST local minimum below threshold
-    // (critical for wound guitar strings so harmonics don't hijack the pitch)
     const threshold = 0.16;
     let tauEstimate = -1;
     for (let tau = tauMin; tau < tauMax; tau++) {
@@ -698,7 +967,6 @@
       }
     }
 
-    // Fallback: best global minimum if slightly noisier than threshold
     if (tauEstimate === -1) {
       let minVal = 1;
       let minIdx = -1;
@@ -717,7 +985,6 @@
 
     const confidence = Math.max(0, Math.min(1, 1 - yinBuffer[tauEstimate]));
 
-    // 5. Parabolic interpolation around tauEstimate for sub-sample precision
     let betterTau = tauEstimate;
     if (tauEstimate > 1 && tauEstimate < tauMax) {
       const s0 = yinBuffer[tauEstimate - 1];
@@ -737,7 +1004,7 @@
     return { freq, confidence, db };
   }
 
-  // --- Map Detected Frequency to Target Ring & Note ---
+  // --- Resolve Target Note for Chromatic Section ---
   function resolveTarget(freq) {
     const preset = getPreset();
 
@@ -745,17 +1012,15 @@
       if (state.lockedRing !== null && preset[state.lockedRing]) {
         const entry = preset[state.lockedRing];
         const targetFreq = midiToFreq(entry.midi);
-        const cents = centsBetween(freq, targetFreq);
         return {
           ring: entry.ring,
           midi: entry.midi,
           targetFreq,
-          cents,
+          cents: centsBetween(freq, targetFreq),
           label: entry.name
         };
       }
 
-      // Find nearest guitar string by semitone / log-frequency distance
       let best = preset[0];
       let bestAbsCents = Infinity;
       for (const entry of preset) {
@@ -768,27 +1033,23 @@
       }
 
       const targetFreq = midiToFreq(best.midi);
-      const cents = centsBetween(freq, targetFreq);
       return {
         ring: best.ring,
         midi: best.midi,
         targetFreq,
-        cents,
+        cents: centsBetween(freq, targetFreq),
         label: best.name
       };
     }
 
-    // Chromatic mode: nearest equal-tempered semitone
     const midi = Math.round(freqToMidiFloat(freq));
     const targetFreq = midiToFreq(midi);
-    const cents = centsBetween(freq, targetFreq);
-    const parts = formatMidiParts(midi);
     return {
       ring: 0,
       midi,
       targetFreq,
-      cents,
-      label: parts.full
+      cents: centsBetween(freq, targetFreq),
+      label: formatMidiParts(midi).full
     };
   }
 
@@ -808,12 +1069,11 @@
   }
 
   function updateToleranceZone() {
-    // Full meter width represents 100 cents (-50 to +50)
     const widthPct = Math.max(2, state.toleranceCents * 2);
     el.meterZoneIntune.style.width = `${widthPct}%`;
   }
 
-  // --- Build String Selector Chips ---
+  // --- String Selector Chips ---
   function renderStringChips() {
     const preset = getPreset();
     if (!preset) {
@@ -824,7 +1084,6 @@
     el.stringSelector.classList.remove('hidden');
     el.unlockStringBtn.classList.toggle('hidden', state.lockedRing === null);
 
-    // Display left-to-right low E2 (ring 5) -> high e4 (ring 0), like looking at a guitar neck
     const ordered = [...preset].reverse();
     el.stringsGrid.innerHTML = '';
 
@@ -884,16 +1143,10 @@
       el.targetReadout.textContent = 'Target: —';
     }
     updateStringChipHighlights();
-    updateIdleOverlay();
     updateReferenceTonePitch();
   }
 
-  function updateIdleOverlay() {
-    const hide = state.isListening || state.lockedRing !== null;
-    el.strobeIdleOverlay.classList.toggle('hidden-soft', hide);
-  }
-
-  // --- Display Mode Layout (Both / Strobe / Chromatic) ---
+  // --- Display Mode Layout ---
   function updateDisplayMode() {
     el.strobePanel.classList.toggle('hidden', state.displayMode === 'chromatic');
     el.chromaticPanel.classList.toggle('hidden', state.displayMode === 'strobe');
@@ -902,7 +1155,6 @@
     }
   }
 
-  // --- Strobe Direction Legend ---
   function updateStrobeLegend() {
     if (state.strobeDirection === 'cw') {
       el.dirFlatLabel.textContent = '\u21BA CCW = FLAT';
@@ -913,7 +1165,7 @@
     }
   }
 
-  // --- Canvas Sizing (Retina DPR aware) ---
+  // --- Canvas Sizing ---
   function resizeStrobeCanvas() {
     const wrapper = el.strobeCanvas.parentElement;
     if (!wrapper) return;
@@ -926,15 +1178,14 @@
     el.strobeCanvas.height = Math.round(size * dpr);
     strobeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Compute 6 concentric ring radii (Ring 0 = outermost high e4)
     const maxR = size * 0.455;
-    const minInnerR = size * 0.135;
+    const minInnerR = size * 0.14;
     const totalSpan = maxR - minInnerR;
-    const gap = Math.max(2.5, size * 0.009);
+    const gap = Math.max(2.5, size * 0.0085);
     const thickness = (totalSpan - gap * 5) / 6;
 
     ringGeom = [];
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < RING_COUNT; i++) {
       const outerR = maxR - i * (thickness + gap);
       const innerR = outerR - thickness;
       ringGeom.push({
@@ -946,7 +1197,7 @@
     }
   }
 
-  // --- Render 6-Ring Concentric Stroboscopic Disc ---
+  // --- Render True Optical 6-Ring Stroboscopic Disc ---
   function renderStrobeCanvas() {
     const ctx = strobeCtx;
     const size = canvasSize;
@@ -957,173 +1208,157 @@
 
     ctx.clearRect(0, 0, size, size);
 
-    // Subtle circular backing plate
-    ctx.save();
+    // Subtle backing disc
     ctx.beginPath();
     ctx.arc(cx, cy, size * 0.478, 0, Math.PI * 2);
-    ctx.fillStyle = isDark ? 'rgba(10, 13, 20, 0.92)' : 'rgba(226, 232, 240, 0.85)';
+    ctx.fillStyle = isDark ? 'rgba(10, 13, 20, 0.94)' : 'rgba(226, 232, 240, 0.88)';
     ctx.fill();
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.12)';
     ctx.stroke();
-    ctx.restore();
 
-    const absCents = Math.abs(state.smoothCents);
-    const isInTune = state.hasSignal && absCents <= state.toleranceCents;
-    const isSharp = state.hasSignal && state.smoothCents > state.toleranceCents;
+    // Update offscreen polar ImageData directly from raw optical phase bins
+    const data = offImgData.data;
+    const baseR = isDark ? 19 : 210;
+    const baseG = isDark ? 24 : 218;
+    const baseB = isDark ? 36 : 229;
 
-    // Color palette for active ring (matches nome accents)
-    let activeBright;
-    let activeGlow;
-    if (isInTune) {
-      activeBright = isDark ? '#38ef7d' : '#059669';
-      activeGlow = isDark ? 'rgba(56, 239, 125, 0.5)' : 'rgba(5, 150, 105, 0.35)';
-    } else if (isSharp) {
-      activeBright = '#f59e0b';
-      activeGlow = 'rgba(245, 158, 11, 0.45)';
-    } else {
-      activeBright = isDark ? '#00f2fe' : '#0284c7';
-      activeGlow = isDark ? 'rgba(0, 242, 254, 0.45)' : 'rgba(2, 132, 199, 0.35)';
+    // Bright cyan strobe illumination (matches nome accent)
+    const brightR = isDark ? 0 : 2;
+    const brightG = isDark ? 242 : 132;
+    const brightB = isDark ? 254 : 199;
+
+    // Per-ring highlight (emerald tint on ring only if user toggled lock or chromatic confirms in tune)
+    const ringIntensity = new Float32Array(RING_COUNT * STROBE_BINS);
+    const ringHasWave = new Uint8Array(RING_COUNT);
+    const contrast = 5.5; // Maps raw boosted amplitude cleanly onto neon-bright contrast
+    const visualFloor = 0.01; // Suppresses tiny sub-1% residual haze on dark OLEDs
+
+    for (let k = 0; k < RING_COUNT; k++) {
+      const offset = k * STROBE_BINS;
+      let peak = 0;
+      for (let b = 0; b < STROBE_BINS; b++) {
+        const v = state.displayBins[offset + b];
+        if (v > peak) peak = v;
+        const pos = Math.max(0, v - visualFloor);
+        ringIntensity[offset + b] = Math.tanh(pos * contrast);
+      }
+      if (peak > 0.04) ringHasWave[k] = 1;
     }
 
-    const inactiveBright = isDark ? 'rgba(148, 163, 184, 0.24)' : 'rgba(51, 65, 85, 0.24)';
-    const darkSeg = isDark ? 'rgba(19, 23, 34, 0.92)' : 'rgba(241, 245, 249, 0.95)';
-    const activeDarkSeg = isDark ? 'rgba(10, 15, 25, 0.95)' : 'rgba(226, 232, 240, 0.95)';
+    const totalPx = LUT_SIZE * LUT_SIZE;
+    for (let i = 0; i < totalPx; i++) {
+      const k = lutRing[i];
+      const p = i * 4;
+      if (k === -1) {
+        data[p + 3] = 0;
+        continue;
+      }
 
-    // Draw each ring from outer (0 = high e4) to inner (5 = low E2)
-    for (let i = 0; i < 6; i++) {
-      const g = ringGeom[i];
+      const lum = ringIntensity[k * STROBE_BINS + lutBin[i]];
+      const cov = lutEdge[i];
+
+      // Mix dark ring background -> blazing bright standing-wave bar
+      data[p] = (baseR + (brightR - baseR) * lum) | 0;
+      data[p + 1] = (baseG + (brightG - baseG) * lum) | 0;
+      data[p + 2] = (baseB + (brightB - baseB) * lum) | 0;
+      data[p + 3] = (235 * cov) | 0;
+    }
+
+    offCtx.putImageData(offImgData, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(offscreenCanvas, 0, 0, size, size);
+
+    // Draw crisp concentric ring hairlines & 6 o'clock note badges
+    for (let k = 0; k < RING_COUNT; k++) {
+      const g = ringGeom[k];
       if (!g) continue;
 
-      const segments = RING_SEGMENTS[i];
-      const segStep = (Math.PI * 2) / segments;
-      const angle = state.ringAngles[i];
+      const isLocked = preset && state.lockedRing === k;
+      const isTuned = preset && state.tunedStrings.has(k);
 
-      const isRingActive =
-        state.tuningMode === 'chromatic'
-          ? state.hasSignal
-          : (state.hasSignal && state.activeRing === i) || state.lockedRing === i;
-
-      const isRingTuned = preset && state.tunedStrings.has(i);
-      const isRingLocked = preset && state.lockedRing === i;
-
-      // Dark ring base
-      ctx.beginPath();
-      ctx.arc(cx, cy, g.midR, 0, Math.PI * 2);
-      ctx.strokeStyle = isRingActive ? activeDarkSeg : darkSeg;
-      ctx.lineWidth = g.thickness;
-      ctx.stroke();
-
-      // Alternating bright strobe bars
-      ctx.save();
-      if (isRingActive && state.hasSignal) {
-        ctx.shadowColor = activeGlow;
-        ctx.shadowBlur = i === 0 || isInTune ? 11 : 7;
-      }
-
-      const barArc = segStep * 0.48;
-      ctx.beginPath();
-      for (let s = 0; s < segments; s++) {
-        const start = angle + s * segStep - Math.PI / 2;
-        ctx.moveTo(cx + Math.cos(start) * g.midR, cy + Math.sin(start) * g.midR);
-        ctx.arc(cx, cy, g.midR, start, start + barArc);
-      }
-
-      if (isRingActive && state.hasSignal) {
-        ctx.strokeStyle = activeBright;
-      } else if (isRingLocked) {
-        ctx.strokeStyle = isDark ? 'rgba(79, 172, 254, 0.65)' : 'rgba(37, 99, 235, 0.6)';
-      } else if (isRingTuned) {
-        ctx.strokeStyle = isDark ? 'rgba(56, 239, 125, 0.42)' : 'rgba(5, 150, 105, 0.36)';
-      } else {
-        ctx.strokeStyle = inactiveBright;
-      }
-      ctx.lineWidth = g.thickness - 1.5;
-      ctx.lineCap = 'butt';
-      ctx.stroke();
-      ctx.restore();
-
-      // Crisp hairline borders for separation between concentric rings
       ctx.beginPath();
       ctx.arc(cx, cy, g.outerR, 0, Math.PI * 2);
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = isRingActive && state.hasSignal
-        ? activeBright
+      ctx.lineWidth = isLocked ? 2 : 1;
+      ctx.strokeStyle = isLocked
+        ? (isDark ? '#4facfe' : '#2563eb')
+        : ringHasWave[k]
+        ? (isDark ? 'rgba(0, 242, 254, 0.35)' : 'rgba(2, 132, 199, 0.35)')
         : isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.1)';
       ctx.stroke();
 
-      // Small ring note pill at 6 o'clock (never interferes with 12 o'clock alignment reticle)
-      if (preset && preset[i]) {
+      // Ring note label pill at 6 o'clock
+      if (preset && preset[k]) {
         const labelY = cy + g.midR;
-        const badgeR = Math.max(7.5, g.thickness * 0.47);
+        const badgeR = Math.max(7.5, g.thickness * 0.45);
         ctx.beginPath();
         ctx.arc(cx, labelY, badgeR, 0, Math.PI * 2);
-        ctx.fillStyle = isRingActive && state.hasSignal
-          ? activeBright
+        ctx.fillStyle = isLocked
+          ? (isDark ? '#4facfe' : '#2563eb')
           : isDark ? '#0f1420' : '#ffffff';
         ctx.fill();
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = isRingActive && state.hasSignal
-          ? activeBright
-          : isRingTuned
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = isLocked
+          ? (isDark ? '#4facfe' : '#2563eb')
+          : isTuned
           ? (isDark ? '#38ef7d' : '#059669')
-          : (isDark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(15, 23, 42, 0.2)');
+          : ringHasWave[k]
+          ? (isDark ? '#00f2fe' : '#0284c7')
+          : (isDark ? 'rgba(255, 255, 255, 0.2)' : 'rgba(15, 23, 42, 0.2)');
         ctx.stroke();
 
-        ctx.fillStyle = isRingActive && state.hasSignal
+        ctx.fillStyle = isLocked
           ? (isDark ? '#04101e' : '#ffffff')
+          : isTuned
+          ? (isDark ? '#38ef7d' : '#059669')
           : isDark ? '#e2e8f0' : '#0f172a';
         ctx.font = `700 ${Math.max(9, Math.round(badgeR * 1.18))}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(preset[i].label, cx, labelY + 0.5);
+        ctx.fillText(preset[k].label, cx, labelY + 0.5);
       }
     }
 
-    // Center hub showing current note or outer-ring cue
+    // Center hub
     const hubR = ringGeom[5] ? Math.max(18, ringGeom[5].innerR - 4) : 28;
     ctx.beginPath();
     ctx.arc(cx, cy, hubR, 0, Math.PI * 2);
     ctx.fillStyle = isDark ? '#131722' : '#ffffff';
     ctx.fill();
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = state.hasSignal
-      ? activeBright
+    ctx.strokeStyle = state.isListening
+      ? (isDark ? 'rgba(0, 242, 254, 0.4)' : 'rgba(2, 132, 199, 0.4)')
       : isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(15, 23, 42, 0.12)';
     ctx.stroke();
 
-    if (state.hasSignal) {
-      ctx.fillStyle = activeBright;
-      ctx.font = `800 ${Math.round(hubR * 0.72)}px "JetBrains Mono", monospace`;
+    if (state.tuningMode === 'chromatic') {
+      const midi = state.hasSignal && state.activeMidi !== null
+        ? state.activeMidi
+        : Math.round(freqToMidiFloat(state.chromaticTargetFreq));
+      const parts = formatMidiParts(midi);
+      ctx.fillStyle = state.hasSignal ? (isDark ? '#00f2fe' : '#0284c7') : (isDark ? '#6b7280' : '#64748b');
+      ctx.font = `800 ${Math.round(hubR * 0.62)}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(state.activeNoteText + state.activeNoteAcc, cx, cy - hubR * 0.08);
-
+      ctx.fillText(parts.letter + parts.accidental, cx, cy - hubR * 0.12);
+      ctx.fillStyle = isDark ? '#9ca3af' : '#475569';
+      ctx.font = `600 ${Math.max(7, Math.round(hubR * 0.22))}px "JetBrains Mono", monospace`;
+      ctx.fillText(`${state.chromaticTargetFreq.toFixed(0)} Hz`, cx, cy + hubR * 0.36);
+    } else {
       ctx.fillStyle = isDark ? '#9ca3af' : '#475569';
       ctx.font = `700 ${Math.max(8, Math.round(hubR * 0.28))}px "JetBrains Mono", monospace`;
-      const sign = state.smoothCents >= 0 ? '+' : '';
-      ctx.fillText(`${sign}${state.smoothCents.toFixed(0)}¢`, cx, cy + hubR * 0.44);
-    } else if (state.isListening || state.lockedRing !== null) {
-      if (state.tuningMode !== 'chromatic') {
-        ctx.fillStyle = isDark ? '#6b7280' : '#64748b';
-        ctx.font = `700 ${Math.max(8, Math.round(hubR * 0.29))}px "JetBrains Mono", monospace`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(state.lockedRing !== null && preset ? preset[state.lockedRing].name : '6-RING', cx, cy - hubR * 0.1);
-        ctx.font = `600 ${Math.max(7, Math.round(hubR * 0.21))}px "JetBrains Mono", monospace`;
-        ctx.fillText('STROBE', cx, cy + hubR * 0.28);
-      } else {
-        ctx.fillStyle = isDark ? '#6b7280' : '#64748b';
-        ctx.font = `700 ${Math.max(8, Math.round(hubR * 0.3))}px "JetBrains Mono", monospace`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('CHR', cx, cy - hubR * 0.08);
-        ctx.font = `600 ${Math.max(7, Math.round(hubR * 0.21))}px "JetBrains Mono", monospace`;
-        ctx.fillText('12-NOTE', cx, cy + hubR * 0.28);
-      }
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        state.lockedRing !== null && preset ? preset[state.lockedRing].name : 'OPTICAL',
+        cx,
+        cy - hubR * 0.12
+      );
+      ctx.font = `600 ${Math.max(7, Math.round(hubR * 0.21))}px "JetBrains Mono", monospace`;
+      ctx.fillText('STROBE', cx, cy + hubR * 0.26);
     }
 
-    // Fixed 12 o'clock alignment reticle triangle (visual lock reference)
+    // Fixed 12 o'clock alignment reticle triangle
     const retY = cy - size * 0.478;
     const triHalf = 6;
     ctx.beginPath();
@@ -1131,11 +1366,11 @@
     ctx.lineTo(cx - triHalf, retY - 2);
     ctx.lineTo(cx + triHalf, retY - 2);
     ctx.closePath();
-    ctx.fillStyle = state.hasSignal ? activeBright : (isDark ? '#00f2fe' : '#0284c7');
+    ctx.fillStyle = isDark ? '#00f2fe' : '#0284c7';
     ctx.fill();
   }
 
-  // Handle tap on a concentric ring to lock/unlock it
+  // Handle tap directly on a concentric ring
   function handleCanvasTap(evt) {
     if (state.tuningMode === 'chromatic' || !ringGeom.length) return;
     const rect = el.strobeCanvas.getBoundingClientRect();
@@ -1149,13 +1384,12 @@
         return;
       }
     }
-    // Tapping center hub unlocks ring
     if (dist < ringGeom[5].innerR && state.lockedRing !== null) {
       toggleLockRing(state.lockedRing);
     }
   }
 
-  // --- Update UI Readouts ---
+  // --- Update Chromatic Readouts ---
   function resetReadoutDisplay() {
     el.noteValueWrapper.classList.remove('intune', 'flat', 'sharp');
     el.centsReadout.classList.remove('intune', 'flat', 'sharp');
@@ -1202,7 +1436,6 @@
     const sign = cents >= 0 ? '+' : '';
     el.centsReadout.textContent = `${sign}${cents.toFixed(1)} ¢`;
     el.freqDisplay.textContent = `${state.detectedFreq.toFixed(2)} Hz`;
-    el.diagConf.textContent = `${Math.round(state.confidence * 100)}%`;
 
     const preset = getPreset();
     const lockTag = preset && state.lockedRing !== null ? 'Locked' : 'Target';
@@ -1211,11 +1444,9 @@
       : `${state.activeNoteText}${state.activeNoteAcc}${state.activeOctave}`;
     el.targetReadout.textContent = `${lockTag}: ${label} (${state.targetFreq.toFixed(2)} Hz)`;
 
-    // Needle position clamped to [-50, +50] cents
     const clamped = Math.max(-50, Math.min(50, cents));
     el.meterNeedle.style.left = `${50 + clamped}%`;
 
-    // Reset state classes
     el.noteValueWrapper.classList.remove('intune', 'flat', 'sharp');
     el.centsReadout.classList.remove('intune', 'flat', 'sharp');
     el.meterNeedle.classList.remove('active-intune', 'active-flat', 'active-sharp');
@@ -1235,16 +1466,13 @@
       el.dirLockLabel.classList.add('active-lock');
       el.intuneOverlay.classList.add('active');
 
-      // Mark string chip tuned if held steadily in tune for 450 ms
       if (preset) {
         const now = performance.now();
         if (state.inTuneHoldRing !== state.activeRing) {
           state.inTuneHoldRing = state.activeRing;
           state.inTuneHoldStart = now;
         } else if (now - state.inTuneHoldStart >= 450) {
-          if (!state.tunedStrings.has(state.activeRing)) {
-            state.tunedStrings.add(state.activeRing);
-          }
+          state.tunedStrings.add(state.activeRing);
         }
       }
     } else {
@@ -1274,40 +1502,24 @@
     updateStringChipHighlights();
   }
 
-  // --- Main Animation & DSP Loop ---
-  function computeTargetVelocity(cents, segCount, sensMult) {
-    // Standard Peterson strobe physics: Sharp (+) => Clockwise (+), Flat (-) => Counter-Clockwise (-)
-    const dirSign = state.strobeDirection === 'cw' ? 1 : -1;
-
-    // Gentle dead-zone inside 0.15 cents so locked notes sit dead still
-    if (Math.abs(cents) < 0.15) return 0;
-
-    // Soft-saturate velocity to stay far below the 60 fps wagon-wheel Nyquist aliasing limit
-    const segAngle = (Math.PI * 2) / segCount;
-    const maxSafeRadPerSec = segAngle * 11; // ~0.18 segment/frame at 60 fps => unmistakable direction
-    const normalized = Math.tanh((cents * sensMult) / 14);
-    return dirSign * normalized * maxSafeRadPerSec;
-  }
-
+  // --- Main Render & Chromatic Processing Loop ---
   function renderFrame(timestamp) {
     if (!state.lastFrameTime) state.lastFrameTime = timestamp;
     const dt = Math.min(0.05, Math.max(0.001, (timestamp - state.lastFrameTime) / 1000));
     state.lastFrameTime = timestamp;
 
-    // 1. Live audio analysis
+    // 1. Chromatic YIN processing (boosted mic branch)
     if (state.isListening && analyser && timeBuffer && audioCtx) {
       analyser.getFloatTimeDomainData(timeBuffer);
       const res = detectPitchYIN(timeBuffer, audioCtx.sampleRate);
       state.inputDb = res.db;
 
-      // Update input level meter (-65 dB to -6 dB mapped to 0..100%)
-      const levelPct = Math.max(0, Math.min(100, ((res.db + 65) / 59) * 100));
+      const levelPct = Math.max(0, Math.min(100, ((res.db + 70) / 64) * 100));
       el.levelFill.style.width = `${levelPct.toFixed(1)}%`;
       el.levelDb.textContent = res.db > -90 ? `${Math.round(res.db)} dB` : '-- dB';
 
       if (res.freq > 0 && res.confidence >= 0.72) {
         const midiFloat = freqToMidiFloat(res.freq);
-        // Reset median smoothing immediately when jumping to a different note/string
         if (state.lastStableMidi !== null && Math.abs(midiFloat - state.lastStableMidi) > 1.4) {
           state.freqHistory = [];
         }
@@ -1323,15 +1535,21 @@
         const firstSignal = !state.hasSignal;
 
         state.hasSignal = true;
-        state.signalHoldTimer = 0.28; // Hold readout briefly between decays
+        state.signalHoldTimer = 0.3;
         state.detectedFreq = stableFreq;
         state.confidence = res.confidence;
         state.targetFreq = target.targetFreq;
         state.activeRing = target.ring;
         state.activeMidi = target.midi;
-        state.rawCents = target.cents;
 
-        // Smooth cents to remove jitter without sluggishness
+        // In Chromatic mode, steer the raw optical strobe target frequency to match the detected note
+        if (state.tuningMode === 'chromatic') {
+          if (Math.abs(target.targetFreq - state.chromaticTargetFreq) > 0.5) {
+            state.chromaticTargetFreq = target.targetFreq;
+            syncStrobeFreqs();
+          }
+        }
+
         const alpha = firstSignal || Math.abs(target.cents - prevCents) > 12 ? 0.55 : 0.22;
         state.smoothCents = prevCents + (target.cents - prevCents) * alpha;
 
@@ -1341,47 +1559,24 @@
         state.activeOctave = parts.octave;
 
         updateActiveReadout();
-      } else {
-        if (state.hasSignal) {
-          state.signalHoldTimer -= dt;
-          if (state.signalHoldTimer <= 0) {
-            state.hasSignal = false;
-            state.confidence = 0;
-            state.inTuneHoldRing = -1;
-            state.inTuneHoldStart = 0;
-            el.diagConf.textContent = '--%';
-            el.freqDisplay.textContent = '---.-- Hz';
-            resetReadoutDisplay();
-          }
+      } else if (state.hasSignal) {
+        state.signalHoldTimer -= dt;
+        if (state.signalHoldTimer <= 0) {
+          state.hasSignal = false;
+          state.confidence = 0;
+          state.inTuneHoldRing = -1;
+          state.inTuneHoldStart = 0;
+          el.freqDisplay.textContent = '---.-- Hz';
+          resetReadoutDisplay();
         }
       }
     }
 
-    // 2. Advance 6 concentric strobe rings smoothly
-    const sensMult = SENSITIVITY_GAIN[state.strobeSensitivity] || 1.0;
-    const isChromatic = state.tuningMode === 'chromatic';
-
-    for (let i = 0; i < 6; i++) {
-      let targetVel = 0;
-
-      if (state.hasSignal) {
-        if (isChromatic) {
-          targetVel = computeTargetVelocity(
-            state.smoothCents * CHROMATIC_RING_RATIOS[i],
-            RING_SEGMENTS[i],
-            sensMult
-          );
-        } else if (i === state.activeRing) {
-          targetVel = computeTargetVelocity(state.smoothCents, RING_SEGMENTS[i], sensMult);
-        }
-      }
-
-      // Smooth acceleration while active; gentle flywheel coast-down on release
-      const damp = state.hasSignal && (isChromatic || i === state.activeRing) ? 14 : 6.5;
-      const blend = 1 - Math.exp(-damp * dt);
-      state.ringVelocities[i] += (targetVel - state.ringVelocities[i]) * blend;
-      if (Math.abs(state.ringVelocities[i]) < 0.001) state.ringVelocities[i] = 0;
-      state.ringAngles[i] = (state.ringAngles[i] + state.ringVelocities[i] * dt) % (Math.PI * 2);
+    // 2. Smoothly copy latest raw optical strobe bins (no filtering/locking — pure standing wave!)
+    const blend = 1 - Math.exp(-38 * dt);
+    const totalBins = RING_COUNT * STROBE_BINS;
+    for (let i = 0; i < totalBins; i++) {
+      state.displayBins[i] += (state.strobeBins[i] - state.displayBins[i]) * blend;
     }
 
     // 3. Draw strobe canvas if visible
@@ -1424,7 +1619,7 @@
     }
   }
 
-  // --- Theme Persistence ---
+  // --- Theme & Mic Gain UI Helpers ---
   function applyTheme(theme) {
     state.theme = theme === 'light' ? 'light' : 'dark';
     el.body.setAttribute('data-theme', state.theme);
@@ -1437,18 +1632,25 @@
     }
   }
 
+  function applyMicGain(gain) {
+    const g = Math.max(1, Math.min(40, Math.round(gain)));
+    state.micGain = g;
+    el.micGainSlider.value = String(g);
+    el.micGainVal.textContent = `${g}x (+${gainToDb(g).toFixed(1)} dB)`;
+    el.diagGain.textContent = `${g}x`;
+    if (micGainNode && audioCtx) {
+      micGainNode.gain.setTargetAtTime(g, audioCtx.currentTime, 0.02);
+    }
+    localStorage.setItem('tuner_mic_gain', String(g));
+  }
+
   // --- Event Listeners ---
   function setupEventListeners() {
-    // Primary start / stop microphone button
     el.micBtn.addEventListener('click', () => {
-      if (state.isListening) {
-        stopMicrophone();
-      } else {
-        startMicrophone();
-      }
+      if (state.isListening) stopMicrophone();
+      else startMicrophone();
     });
 
-    // Spacebar toggle on desktop
     window.addEventListener('keydown', (e) => {
       const tag = e.target && e.target.tagName;
       if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'BUTTON' && tag !== 'TEXTAREA') {
@@ -1459,14 +1661,12 @@
       }
     });
 
-    // Theme toggle
     el.themeToggleBtn.addEventListener('click', () => {
       const next = state.theme === 'dark' ? 'light' : 'dark';
       applyTheme(next);
       localStorage.setItem('tuner_theme', next);
     });
 
-    // Display mode tabs (Both / Strobe / Chromatic)
     el.vizTabs.forEach((tab) => {
       tab.addEventListener('click', () => {
         el.vizTabs.forEach((t) => {
@@ -1480,7 +1680,6 @@
       });
     });
 
-    // Tuning mode segmented buttons (Guitar / Drop D / Chromatic)
     el.tuningButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         el.tuningButtons.forEach((b) => {
@@ -1500,71 +1699,77 @@
         } else if (state.tuningMode === 'dropd') {
           el.modeSubtext.textContent = 'Outer ring e4 \u2192 inner ring D2';
         } else {
-          el.modeSubtext.textContent = 'All 12 notes · multi-ring harmonic strobe';
+          el.modeSubtext.textContent = 'All 12 notes · 6-ring optical strobe';
         }
 
         renderStringChips();
         resetReadoutDisplay();
-        updateIdleOverlay();
+        syncStrobeFreqs();
+        if (strobeWorkletNode && strobeWorkletNode.port) {
+          strobeWorkletNode.port.postMessage({ type: 'reset' });
+        }
+        state.strobeBins.fill(0);
         updateReferenceTonePitch();
       });
     });
 
-    // Unlock locked ring button
     el.unlockStringBtn.addEventListener('click', () => {
       state.lockedRing = null;
       resetReadoutDisplay();
-      updateIdleOverlay();
       updateReferenceTonePitch();
     });
 
-    // Tap directly on strobe rings
     el.strobeCanvas.addEventListener('click', handleCanvasTap);
 
-    // Advanced drawer toggle
     el.drawerToggleBtn.addEventListener('click', () => {
       const expanded = el.drawerToggleBtn.getAttribute('aria-expanded') === 'true';
       el.drawerToggleBtn.setAttribute('aria-expanded', String(!expanded));
       el.drawerContent.classList.toggle('hidden', expanded);
     });
 
-    // Reference pitch A4 controls
+    // Mic Gain Boost
+    el.micGainSlider.addEventListener('input', (e) => {
+      applyMicGain(parseInt(e.target.value, 10));
+    });
+
+    // Strobe persistence decay time
+    el.strobePersistSelect.addEventListener('change', (e) => {
+      state.strobeTau = parseFloat(e.target.value) || 0.32;
+      syncStrobeTau();
+      localStorage.setItem('tuner_strobe_tau', String(state.strobeTau));
+    });
+
+    // Strobe spin direction (recomputes polar LUT immediately)
+    el.strobeDirSelect.addEventListener('change', (e) => {
+      state.strobeDirection = e.target.value;
+      buildPolarLUT();
+      updateStrobeLegend();
+      localStorage.setItem('tuner_strobe_dir', state.strobeDirection);
+    });
+
+    // Reference pitch A4
     const setA4 = (hz) => {
       state.a4Freq = Math.max(415, Math.min(466, Math.round(hz)));
       el.a4Val.textContent = String(state.a4Freq);
       el.diagA4.textContent = `${state.a4Freq} Hz`;
       localStorage.setItem('tuner_a4', String(state.a4Freq));
+      syncStrobeFreqs();
       updateReferenceTonePitch();
     };
     el.a4Minus1.addEventListener('click', () => setA4(state.a4Freq - 1));
     el.a4Plus1.addEventListener('click', () => setA4(state.a4Freq + 1));
     el.a4Reset.addEventListener('click', () => setA4(440));
 
-    // Strobe spin direction
-    el.strobeDirSelect.addEventListener('change', (e) => {
-      state.strobeDirection = e.target.value;
-      updateStrobeLegend();
-      localStorage.setItem('tuner_strobe_dir', state.strobeDirection);
-    });
-
-    // Strobe sensitivity
-    el.strobeSensSelect.addEventListener('change', (e) => {
-      state.strobeSensitivity = e.target.value;
-    });
-
-    // In-tune tolerance
     el.toleranceSelect.addEventListener('change', (e) => {
       state.toleranceCents = parseFloat(e.target.value) || 3;
       updateToleranceZone();
     });
 
-    // Noise gate slider
     el.gateSlider.addEventListener('input', (e) => {
       state.gateDb = parseInt(e.target.value, 10);
-      el.gateValText.textContent = `${state.gateDb} dB`;
+      el.gateValText.textContent = `${state.gateDb} dB (post-gain)`;
     });
 
-    // Raw Mic toggle (restarts stream smoothly if currently listening)
     el.rawMicToggle.addEventListener('change', async (e) => {
       state.rawMic = e.target.checked;
       if (state.isListening) {
@@ -1573,7 +1778,6 @@
       }
     });
 
-    // Reference tone toggle
     el.refToneBtn.addEventListener('click', () => {
       if (state.tonePlaying) {
         stopReferenceTone();
@@ -1583,7 +1787,6 @@
       }
     });
 
-    // Info modal
     el.infoModalBtn.addEventListener('click', () => el.infoModal.classList.remove('hidden'));
     el.closeModalBtn.addEventListener('click', () => el.infoModal.classList.add('hidden'));
     el.modalOkBtn.addEventListener('click', () => el.infoModal.classList.add('hidden'));
@@ -1591,10 +1794,8 @@
       if (e.target === el.infoModal) el.infoModal.classList.add('hidden');
     });
 
-    // Resize handling
     window.addEventListener('resize', resizeStrobeCanvas);
 
-    // Re-acquire wake lock & resume AudioContext when returning to tab on mobile
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && state.isListening) {
         if (audioCtx && audioCtx.state === 'suspended') {
@@ -1604,7 +1805,6 @@
       }
     });
 
-    // Cleanly release mic when leaving page (clears Android mic indicator)
     window.addEventListener('pagehide', () => {
       if (state.isListening) stopMicrophone();
       if (state.tonePlaying) stopReferenceTone();
@@ -1613,7 +1813,6 @@
 
   // --- Initialization ---
   function init() {
-    // Restore saved preferences
     const savedTheme = localStorage.getItem('tuner_theme');
     if (savedTheme) applyTheme(savedTheme);
 
@@ -1624,12 +1823,26 @@
       el.diagA4.textContent = `${savedA4} Hz`;
     }
 
+    const savedGain = parseInt(localStorage.getItem('tuner_mic_gain'), 10);
+    if (Number.isFinite(savedGain) && savedGain >= 1 && savedGain <= 40) {
+      applyMicGain(savedGain);
+    } else {
+      applyMicGain(12);
+    }
+
+    const savedTau = parseFloat(localStorage.getItem('tuner_strobe_tau'));
+    if (Number.isFinite(savedTau) && savedTau >= 0.1 && savedTau <= 1.0) {
+      state.strobeTau = savedTau;
+      el.strobePersistSelect.value = String(savedTau);
+    }
+
     const savedDir = localStorage.getItem('tuner_strobe_dir');
     if (savedDir === 'cw' || savedDir === 'ccw') {
       state.strobeDirection = savedDir;
       el.strobeDirSelect.value = savedDir;
     }
 
+    buildPolarLUT();
     buildMeterTicks();
     updateStrobeLegend();
     renderStringChips();
